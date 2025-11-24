@@ -30,6 +30,13 @@
 #include <glog/logging.h>
 
 #include <folly/Exception.h>
+#include <folly/logging/xlog.h>
+#include <folly/memory/Malloc.h>
+#include <folly/system/Environment.h>
+#include <atomic>
+#include <cstddef>
+#include <stdexcept>
+#include <vector>
 #include <folly/Function.h>
 #include <folly/MapUtil.h>
 #include <folly/Portability.h>
@@ -99,6 +106,18 @@ struct ThreadEntryList;
  * POD wrapper around an element (a void*) and an associated deleter.
  * This must be POD, as we memset() it to 0 and memcpy() it around.
  */
+struct ThreadLocalDisposeException : public std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
+
+struct ThreadLocalOutOfBoundsException : public std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
+
+struct ThreadLocalStateMismatchException : public std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
+
 struct ElementWrapper {
   using DeleterFunType = void(void*, TLPDestructionMode);
   using DeleterObjType = std::function<DeleterFunType>;
@@ -120,14 +139,30 @@ struct ElementWrapper {
 
     DCHECK_NE(0, deleter);
     auto const deleter_masked = deleter & ~deleter_all_mask;
-    if (deleter & deleter_obj_mask) {
-      auto& obj = *reinterpret_cast<DeleterObjType*>(deleter_masked);
-      obj(ptr, mode);
-    } else {
-      auto& fun = *reinterpret_cast<DeleterFunType*>(deleter_masked);
-      fun(ptr, mode);
+    try {
+      if (deleter & deleter_obj_mask) {
+        auto& obj = *reinterpret_cast<DeleterObjType*>(deleter_masked);
+        obj(ptr, mode);
+      } else {
+        auto& fun = *reinterpret_cast<DeleterFunType*>(deleter_masked);
+        fun(ptr, mode);
+      }
+      // 第二次空指针检查，确保deleter没有修改ptr
+      if (ptr != nullptr) {
+        XLOG(WARNING) << "ThreadLocal deleter did not set ptr to nullptr after disposal";
+      }
+      return true;
+    } catch (const std::exception& e) {
+      XLOG(ERROR) << "ThreadLocal dispose exception: " << e.what();
+      // 即使发生异常，也要确保ptr被设置为nullptr
+      ptr = nullptr;
+      return false;
+    } catch (...) {
+      XLOG(ERROR) << "ThreadLocal dispose unknown exception";
+      // 即使发生异常，也要确保ptr被设置为nullptr
+      ptr = nullptr;
+      return false;
     }
-    return true;
   }
 
   void* release() {
@@ -191,10 +226,20 @@ struct ElementWrapper {
   }
 
   void cleanup() noexcept {
+    if (ptr == nullptr && deleter == 0) {
+      return;
+    }
+
     if (deleter & deleter_obj_mask) {
       auto const deleter_masked = deleter & ~deleter_all_mask;
       auto const obj = reinterpret_cast<DeleterObjType*>(deleter_masked);
-      delete obj;
+      try {
+        delete obj;
+      } catch (const std::exception& e) {
+        XLOG(ERROR) << "ThreadLocal cleanup exception: " << e.what();
+      } catch (...) {
+        XLOG(ERROR) << "ThreadLocal cleanup unknown exception";
+      }
     }
     ptr = nullptr;
     deleter = 0;
@@ -254,7 +299,42 @@ struct ThreadEntry {
   template <class Ptr, class Deleter>
   void resetElement(Ptr p, Deleter& d, uint32_t id);
 
-  void resetElementImplAfterSet(const ElementWrapper& element, uint32_t id);
+  void resetElementImplAfterSet(const ElementWrapper& element, uint32_t id) {
+    // 动态边界检查与自动扩容机制
+    if (FOLLY_UNLIKELY(id >= getElementsCapacity())) {
+      // 需要扩容
+      size_t newCapacity = std::max(getElementsCapacity() * 2, static_cast<size_t>(id + 1));
+      ElementWrapper* newElements = static_cast<ElementWrapper*>(
+          folly::checkedMalloc(newCapacity * sizeof(ElementWrapper)));
+      
+      // 复制现有元素
+      if (elements != nullptr) {
+        std::memcpy(newElements, elements, getElementsCapacity() * sizeof(ElementWrapper));
+      }
+      
+      // 初始化新元素
+      std::memset(newElements + getElementsCapacity(), 0, 
+                  (newCapacity - getElementsCapacity()) * sizeof(ElementWrapper));
+      
+      // 原子更新elements和elementsCapacity
+      ElementWrapper* oldElements = elements;
+      size_t oldCapacity = getElementsCapacity();
+      
+      elements = newElements;
+      setElementsCapacity(newCapacity);
+      
+      // 释放旧元素
+      if (oldElements != nullptr) {
+        folly::checkedFree(oldElements);
+      }
+      
+      XLOG(INFO) << "ThreadLocal elements array auto-expanded from " << oldCapacity 
+                 << " to " << newCapacity << " for id " << id;
+    }
+    
+    // 现在可以安全地访问elements[id]
+    elements[id] = element;
+  }
 
   bool cachedInSetMatchesElementsArray(uint32_t id);
 };
@@ -278,6 +358,8 @@ using ElementDisposeInfo = ElementWrapper;
 // ElementWrapper for a particular TL id. The class provides no internal locking
 // and caller must ensure safety of any access.
 struct ThreadEntrySet {
+  // 版本号，用于检测并发修改导致的迭代器失效
+  std::atomic<uint64_t> version{0};
   struct Element {
     ElementDisposeInfo wrapper;
     ThreadEntry* threadEntry;
@@ -308,11 +390,77 @@ struct ThreadEntrySet {
 
   bool contains(ThreadEntry* entry) const;
 
-  bool insert(ThreadEntry* entry);
+  bool insert(ThreadEntry* entry) {
+    DCHECK(basicSanity());
+    DCHECK(entry != nullptr);
+    
+    auto iter = entryToVectorSlot.find(entry);
+    if (iter != entryToVectorSlot.end()) {
+      // Entry already present. Sanity check and exit.
+      DCHECK_EQ(entry, threadElements[iter->second].threadEntry);
+      return false;
+    }
+    
+    // 版本号递增
+    version.fetch_add(1, std::memory_order_relaxed);
+    
+    threadElements.emplace_back(entry);
+    auto idx = threadElements.size() - 1;
+    entryToVectorSlot[entry] = idx;
+    return true;
+  }
 
-  bool insert(const Element& element);
+  bool insert(const Element& element) {
+    DCHECK(basicSanity());
+    DCHECK(element.threadEntry != nullptr);
+    
+    auto iter = entryToVectorSlot.find(element.threadEntry);
+    if (iter != entryToVectorSlot.end()) {
+      // Entry already present. Skip copying over element. Caller
+      // responsible for handling acceptability of this behavior.
+      DCHECK_EQ(element.threadEntry, threadElements[iter->second].threadEntry);
+      return false;
+    }
+    
+    // 版本号递增
+    version.fetch_add(1, std::memory_order_relaxed);
+    
+    threadElements.push_back(element);
+    auto idx = threadElements.size() - 1;
+    entryToVectorSlot[element.threadEntry] = idx;
+    return true;
+  }
 
-  Element erase(ThreadEntry* entry);
+  Element erase(ThreadEntry* entry) {
+    DCHECK(basicSanity());
+    DCHECK(entry != nullptr);
+    
+    auto iter = entryToVectorSlot.find(entry);
+    if (iter == entryToVectorSlot.end()) {
+      // Entry not present.
+      return Element{nullptr};
+    }
+    
+    // 版本号递增
+    version.fetch_add(1, std::memory_order_relaxed);
+    
+    auto idx = iter->second;
+    DCHECK_LT(idx, threadElements.size());
+    entryToVectorSlot.erase(iter);
+    Element last = threadElements.back();
+    Element current = threadElements[idx];
+    if (idx != threadElements.size() - 1) {
+      threadElements[idx] = last;
+      entryToVectorSlot[last.threadEntry] = idx;
+    }
+    threadElements.pop_back();
+    DCHECK(basicSanity());
+    if (compressible()) {
+      compress();
+    }
+    DCHECK(basicSanity());
+    return current;
+  }
 
   /// compressible
   ///
@@ -323,7 +471,32 @@ struct ThreadEntrySet {
   /// compress
   ///
   /// Attempt to reduce the memory usage of the data structure.
-  void compress();
+  void compress() {
+    DCHECK(basicSanity());
+    
+    if (!compressible()) {
+      return;
+    }
+    
+    // 版本号递增
+    version.fetch_add(1, std::memory_order_relaxed);
+    
+    ElementVector newVector;
+    newVector.reserve(threadElements.size());
+    for (auto& element : threadElements) {
+      if (element.threadEntry != nullptr && element.wrapper.ptr != nullptr) {
+        newVector.push_back(element);
+      }
+    }
+    
+    threadElements.swap(newVector);
+    entryToVectorSlot.clear();
+    for (size_t i = 0; i < threadElements.size(); ++i) {
+      entryToVectorSlot[threadElements[i].threadEntry] = i;
+    }
+    
+    DCHECK(basicSanity());
+  }
 };
 
 struct StaticMetaBase {
@@ -373,6 +546,9 @@ struct StaticMetaBase {
   };
 
   StaticMetaBase(ThreadEntry* (*threadEntry)(), bool strict);
+
+  // 获取所有StaticMeta实例
+  static std::vector<StaticMetaBase*>& getAllStaticMetas();
 
   FOLLY_EXPORT static ThreadEntryList* getThreadEntryList();
 

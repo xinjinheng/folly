@@ -35,6 +35,16 @@ constexpr auto kBigGrowthFactor = 1.7;
 namespace folly {
 namespace threadlocal_detail {
 
+// 存储所有StaticMeta实例的全局列表
+static std::vector<StaticMetaBase*>& getAllStaticMetasImpl() {
+  static auto* metas = new std::vector<StaticMetaBase*>();
+  return *metas;
+}
+
+std::vector<StaticMetaBase*>& StaticMetaBase::getAllStaticMetas() {
+  return getAllStaticMetasImpl();
+}
+
 namespace {
 
 struct murmur_hash_fn {
@@ -274,6 +284,9 @@ StaticMetaBase::StaticMetaBase(ThreadEntry* (*threadEntry)(), bool strict)
   int ret = pthread_key_create(&pthreadKey_, &onThreadExit);
   checkPosixError(ret, "pthread_key_create failed");
   PthreadKeyUnregister::registerKey(pthreadKey_);
+  
+  // 将当前实例添加到全局列表中
+  getAllStaticMetas().push_back(this);
 }
 
 ThreadEntryList* StaticMetaBase::getThreadEntryList() {
@@ -791,6 +804,85 @@ void ThreadEntry::resetElementImplAfterSet(
   size_t uslot = static_cast<size_t>(slot);
   rlock.asNonConstUnsafe().threadElements[uslot].wrapper = element;
 }
+
+namespace {
+
+// ThreadLocal内存泄漏检测类
+struct ThreadLocalLeakDetector {
+  ThreadLocalLeakDetector() {
+    // 注册atexit处理函数
+    std::atexit([]() {
+      ThreadLocalLeakDetector::detectLeaks();
+    });
+  }
+
+  static void detectLeaks() {
+    try {
+      // 检查环境变量是否禁用泄漏检测
+      const char* disableEnv = getenv("FOLLY_TL_DISABLE_LEAK_DETECTION");
+      if (disableEnv && strcmp(disableEnv, "1") == 0) {
+        return;
+      }
+
+      // 获取泄漏检测阈值
+      int threshold = 0;
+      const char* thresholdEnv = getenv("FOLLY_TL_LEAK_THRESHOLD");
+      if (thresholdEnv) {
+        threshold = atoi(thresholdEnv);
+      }
+
+      int leakCount = 0;
+
+      // 遍历所有StaticMeta实例
+      auto& staticMetas = StaticMetaBase::getAllStaticMetas();
+      for (auto meta : staticMetas) {
+        // 遍历所有ThreadEntry
+        ThreadEntryList* threadEntryList = meta->getThreadEntryList();
+        if (!threadEntryList) {
+          continue;
+        }
+
+        ThreadEntry* current = threadEntryList->head;
+        while (current) {
+          // 检查当前ThreadEntry的elements数组
+          auto capacity = current->getElementsCapacity();
+          for (uint32_t i = 0; i < capacity; ++i) {
+            auto& wrapper = current->elements[i];
+            if (wrapper.ptr != nullptr) {
+              // 记录泄漏信息
+              FOLLY_LOG(WARNING, "ThreadLocal leak detected: ptr=%p, id=%u, thread_id=%lu",
+                        wrapper.ptr, i, current->tid_os);
+
+              // 尝试打印堆栈信息
+              if (wrapper.deleter != 0) {
+                FOLLY_LOG(WARNING, "  Deleter: %p", reinterpret_cast<void*>(wrapper.deleter));
+              }
+
+              leakCount++;
+            }
+          }
+
+          current = current->listNext;
+        }
+      }
+
+      if (leakCount > threshold) {
+        FOLLY_LOG(ERROR, "Total ThreadLocal leaks: %d (threshold: %d)", leakCount, threshold);
+      } else if (leakCount > 0) {
+        FOLLY_LOG(INFO, "Total ThreadLocal leaks: %d (below threshold: %d)", leakCount, threshold);
+      }
+    } catch (const std::exception& e) {
+      XLOG(ERROR) << "ThreadLocal leak detection failed: " << e.what();
+    } catch (...) {
+      XLOG(ERROR) << "ThreadLocal leak detection failed with unknown exception";
+    }
+  }
+};
+
+// 静态初始化泄漏检测器
+ThreadLocalLeakDetector leakDetector;
+
+} // namespace
 
 FOLLY_STATIC_CTOR_PRIORITY_MAX
 PthreadKeyUnregister PthreadKeyUnregister::instance_;
