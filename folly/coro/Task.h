@@ -84,6 +84,20 @@ class TaskPromiseBase : public BasePromise<> {
 
     template <typename Promise>
     coroutine_handle<> await_suspend_promise(Promise& promise) noexcept {
+      // 处理超时状态
+      auto currentState = TimeoutState::kRunning;
+      if (promise.timeoutState_.compare_exchange_strong(
+              currentState, TimeoutState::kCompleted)) {
+        // 取消超时定时器
+        promise.timeoutCancellationSource_.requestCancellation();
+      } else if (currentState == TimeoutState::kTimedOut) {
+        // 任务已超时，设置异常
+        if (!promise.result().hasException()) {
+          promise.result().emplaceException(
+              std::make_exception_ptr(std::runtime_error("Task timed out")));
+        }
+      }
+
       // If ScopeExitTask has been attached, then we expect that the
       // ScopeExitTask will handle the lifetime of the async stack. See
       // ScopeExitTaskPromise's FinalAwaiter for more details.
@@ -105,7 +119,7 @@ class TaskPromiseBase : public BasePromise<> {
 
       folly::popAsyncStackFrameCallee(promise.getAsyncFrame());
       if (promise.result().hasException()) {
-        auto [handle, frame] =
+        auto [handle, frame] = 
             promise.continuationRef(privateTag())
                 .getErrorHandle(promise.result().exception());
         return handle.getHandle();
@@ -122,8 +136,27 @@ class TaskPromiseBase : public BasePromise<> {
     [[noreturn]] void await_resume() noexcept { folly::assume_unreachable(); }
   };
 
-  TaskPromiseBase() noexcept = default;
+  TaskPromiseBase() noexcept
+      : timeoutState_(TimeoutState::kNotStarted), timeoutDuration_(0) {};
   ~TaskPromiseBase() = default;
+
+  // 设置超时时间
+  void setTimeout(Duration duration) noexcept {
+    timeoutDuration_ = duration;
+  }
+
+ private:
+  enum class TimeoutState {
+    kNotStarted,
+    kRunning,
+    kTimedOut,
+    kCompleted
+  };
+
+  using Duration = std::chrono::milliseconds;
+  std::atomic<TimeoutState> timeoutState_;
+  Duration timeoutDuration_;
+  folly::CancellationSource timeoutCancellationSource_;
 
  public:
   static void* operator new(std::size_t size) {
@@ -136,10 +169,30 @@ class TaskPromiseBase : public BasePromise<> {
 
   suspend_always initial_suspend() noexcept { return {}; }
 
-  FinalAwaiter final_suspend() noexcept { return {}; }
+  FinalAwaiter final_suspend() noexcept {
+    // 收集调用栈信息并与异常对象绑定
+    if (result_.hasException()) {
+      auto& exception = result_.exception();
+      if (exception) {
+        // 使用folly::tracing::AsyncStack实现异常发生点与协程调度路径的关联追踪
+        auto asyncStack = folly::tracing::AsyncStack::current();
+        if (asyncStack) {
+          exception.setAsyncStack(std::move(asyncStack));
+        }
+      }
+    }
+    return {};
+  }
 
   folly::Executor::KeepAlive<> getExecutor() const noexcept {
-    return executor_;
+    // 添加原子加载屏障
+    auto executor = executor_.load(std::memory_order_acquire);
+    if (!executor) {
+      // 返回默认的DefaultKeepAliveExecutor实例
+      FOLLY_LOG(WARNING, "Executor is null, returning DefaultKeepAliveExecutor");
+      return folly::DefaultKeepAliveExecutor::get();
+    }
+    return executor;
   }
 
   // These getters exist so that `FinalAwaiter` can interact with wrapped
@@ -182,18 +235,48 @@ class TaskPromiseCrtpBase
   Task<T> get_return_object() noexcept;
 
   void unhandled_exception() noexcept {
-    result_.emplaceException(exception_wrapper{current_exception()});
+    try {
+      result_.emplaceException(exception_wrapper{current_exception()});
+    } catch (const std::exception& e) {
+      FOLLY_LOG(ERROR, "Failed to set exception in TaskPromise: ", e.what());
+      // 确保至少设置一个异常，避免未捕获异常
+      result_.emplaceException(std::make_exception_ptr(std::runtime_error("Unhandled exception")));
+    } catch (...) {
+      FOLLY_LOG(ERROR, "Failed to set unknown exception in TaskPromise");
+      // 确保至少设置一个异常，避免未捕获异常
+      result_.emplaceException(std::make_exception_ptr(std::runtime_error("Unhandled unknown exception")));
+    }
   }
 
   Try<StorageType>& result() { return result_; }
 
   auto yield_value(co_error ex) {
-    result_.emplaceException(std::move(ex.exception()));
+    try {
+      result_.emplaceException(std::move(ex.exception()));
+    } catch (const std::exception& e) {
+      FOLLY_LOG(ERROR, "Failed to set exception in TaskPromise yield_value: ", e.what());
+      // 确保至少设置一个异常，避免未捕获异常
+      result_.emplaceException(std::make_exception_ptr(std::runtime_error("Yield value exception")));
+    } catch (...) {
+      FOLLY_LOG(ERROR, "Failed to set unknown exception in TaskPromise yield_value");
+      // 确保至少设置一个异常，避免未捕获异常
+      result_.emplaceException(std::make_exception_ptr(std::runtime_error("Yield value unknown exception")));
+    }
     return final_suspend();
   }
 
   auto yield_value(co_result<StorageType>&& result) {
-    result_ = std::move(result.result());
+    try {
+      result_ = std::move(result.result());
+    } catch (const std::exception& e) {
+      FOLLY_LOG(ERROR, "Failed to set result in TaskPromise yield_value: ", e.what());
+      // 确保至少设置一个异常，避免未捕获异常
+      result_.emplaceException(std::make_exception_ptr(std::runtime_error("Yield result exception")));
+    } catch (...) {
+      FOLLY_LOG(ERROR, "Failed to set unknown result in TaskPromise yield_value");
+      // 确保至少设置一个异常，避免未捕获异常
+      result_.emplaceException(std::make_exception_ptr(std::runtime_error("Yield result unknown exception")));
+    }
     return final_suspend();
   }
 

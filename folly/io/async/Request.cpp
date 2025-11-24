@@ -732,8 +732,20 @@ RequestContext::setShallowCopyContext() {
     }
   }
 
-  static RequestContext defaultContext(0);
-  return std::addressof(defaultContext);
+  // 使用双重检查锁定确保默认上下文的线程安全初始化
+  static std::atomic<RequestContext*> defaultContextPtr{nullptr};
+  static std::mutex defaultContextMutex;
+  
+  RequestContext* ctx = defaultContextPtr.load(std::memory_order_acquire);
+  if (!ctx) {
+    std::lock_guard<std::mutex> lock(defaultContextMutex);
+    ctx = defaultContextPtr.load(std::memory_order_relaxed);
+    if (!ctx) {
+      ctx = new RequestContext(0);
+      defaultContextPtr.store(ctx, std::memory_order_release);
+    }
+  }
+  return ctx;
 }
 
 /* static */ RequestContext* RequestContext::try_get() {
