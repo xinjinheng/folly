@@ -120,12 +120,22 @@ struct ElementWrapper {
 
     DCHECK_NE(0, deleter);
     auto const deleter_masked = deleter & ~deleter_all_mask;
-    if (deleter & deleter_obj_mask) {
-      auto& obj = *reinterpret_cast<DeleterObjType*>(deleter_masked);
-      obj(ptr, mode);
-    } else {
-      auto& fun = *reinterpret_cast<DeleterFunType*>(deleter_masked);
-      fun(ptr, mode);
+    try {
+      if (deleter & deleter_obj_mask) {
+        auto& obj = *reinterpret_cast<DeleterObjType*>(deleter_masked);
+        obj(ptr, mode);
+      } else {
+        auto& fun = *reinterpret_cast<DeleterFunType*>(deleter_masked);
+        fun(ptr, mode);
+      }
+    } catch (const std::exception& e) {
+      LOG(ERROR) << "Exception in ThreadLocal dispose: " << e.what();
+    } catch (...) {
+      LOG(ERROR) << "Unknown exception in ThreadLocal dispose";
+    }
+    // 再次检查ptr有效性，防止deleter中修改了ptr
+    if (ptr != nullptr) {
+      cleanup();
     }
     return true;
   }
@@ -158,6 +168,8 @@ struct ElementWrapper {
     DCHECK_EQ(0, raw & deleter_all_mask);
     deleter = raw;
     ptr = p;
+    // 注册元素到内存泄漏检测器
+    ThreadLocalLeakDetector::instance().registerElement(ptr, typeid(Ptr));
   }
 
   template <typename Ptr, typename Deleter>
@@ -188,9 +200,16 @@ struct ElementWrapper {
     DCHECK_EQ(0, raw & deleter_all_mask);
     deleter = raw | deleter_obj_mask;
     ptr = p;
+    // 注册元素到内存泄漏检测器
+    ThreadLocalLeakDetector::instance().registerElement(ptr, typeid(Ptr));
+  }
   }
 
   void cleanup() noexcept {
+    if (ptr != nullptr) {
+      // 从内存泄漏检测器中注销元素
+      ThreadLocalLeakDetector::instance().unregisterElement(ptr);
+    }
     if (deleter & deleter_obj_mask) {
       auto const deleter_masked = deleter & ~deleter_all_mask;
       auto const obj = reinterpret_cast<DeleterObjType*>(deleter_masked);
@@ -288,10 +307,14 @@ struct ThreadEntrySet {
   // Vector of ThreadEntry for fast iteration during accessAllThreads.
   using ElementVector = std::vector<Element>;
   ElementVector threadElements;
+
   // Map from ThreadEntry* to its slot in the threadElements vector to be able
   // to remove an entry quickly.
   using EntryIndex = std::unordered_map<ThreadEntry*, ElementVector::size_type>;
   EntryIndex entryToVectorSlot;
+
+  // Version number for detecting concurrent modifications
+  std::atomic<uint64_t> version{0};
 
   bool basicSanity() const;
 
@@ -324,6 +347,111 @@ struct ThreadEntrySet {
   ///
   /// Attempt to reduce the memory usage of the data structure.
   void compress();
+};
+
+// 版本号保护的迭代器包装器，用于检测并发修改
+struct VersionedThreadEntrySetIterator {
+  using Iterator = ThreadEntrySet::ElementVector::const_iterator;
+
+  VersionedThreadEntrySetIterator(const ThreadEntrySet& set, Iterator it)
+      : set_(set), it_(it), version_(set.version.load(std::memory_order_acquire)) {}
+
+  // 检查迭代器是否仍然有效
+  bool isValid() const {
+    return version_ == set_.version.load(std::memory_order_acquire);
+  }
+
+  // 前置++运算符
+  VersionedThreadEntrySetIterator& operator++() {
+    DCHECK(isValid()) << "Iterator invalid due to concurrent modification";
+    ++it_;
+    return *this;
+  }
+
+  // 后置++运算符
+  VersionedThreadEntrySetIterator operator++(int) {
+    DCHECK(isValid()) << "Iterator invalid due to concurrent modification";
+    auto temp = *this;
+    ++it_;
+    return temp;
+  }
+
+  // 解引用运算符
+  const ThreadEntrySet::Element& operator*() const {
+    DCHECK(isValid()) << "Iterator invalid due to concurrent modification";
+    return *it_;
+  }
+
+  // 成员访问运算符
+  const ThreadEntrySet::Element* operator->() const {
+    DCHECK(isValid()) << "Iterator invalid due to concurrent modification";
+    return &(*it_);
+  }
+
+  // 相等运算符
+  bool operator==(const VersionedThreadEntrySetIterator& other) const {
+    return &set_ == &other.set_ && it_ == other.it_ && version_ == other.version_;
+  }
+
+  // 不等运算符
+  bool operator!=(const VersionedThreadEntrySetIterator& other) const {
+    return !(*this == other);
+  }
+
+private:
+  const ThreadEntrySet& set_;
+  Iterator it_;
+  uint64_t version_;
+};
+
+// 为ThreadEntrySet添加版本号保护的迭代器接口
+inline VersionedThreadEntrySetIterator begin(const ThreadEntrySet& set) {
+  return VersionedThreadEntrySetIterator(set, set.threadElements.begin());
+}
+
+inline VersionedThreadEntrySetIterator end(const ThreadEntrySet& set) {
+  return VersionedThreadEntrySetIterator(set, set.threadElements.end());
+}
+
+// 内存泄漏检测配置
+struct ThreadLocalLeakDetectionConfig {
+  bool enabled{false};
+  bool reportOnExit{true};
+  bool abortOnLeak{false};
+  std::function<void(const std::string&)> reporter{nullptr};
+};
+
+// 内存泄漏统计信息
+struct ThreadLocalLeakStats {
+  size_t totalElements{0};
+  size_t leakedElements{0};
+  std::unordered_map<std::string, size_t> leakedByType;
+};
+
+// 内存泄漏检测工具类
+class ThreadLocalLeakDetector {
+ public:
+  static ThreadLocalLeakDetector& instance();
+
+  void enable();
+  void disable();
+  void setReportOnExit(bool report);
+  void setAbortOnLeak(bool abort);
+  void setReporter(std::function<void(const std::string&)> reporter);
+
+  void registerElement(void* ptr, const std::type_info& typeInfo);
+  void unregisterElement(void* ptr);
+
+  ThreadLocalLeakStats getStats();
+  void reportLeaks();
+
+ private:
+  ThreadLocalLeakDetector();
+  ~ThreadLocalLeakDetector();
+
+  ThreadLocalLeakDetectionConfig config_;
+  std::mutex mutex_;
+  std::unordered_map<void*, const std::type_info*> elements_;
 };
 
 struct StaticMetaBase {

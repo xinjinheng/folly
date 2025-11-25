@@ -84,6 +84,11 @@ class TaskPromiseBase : public BasePromise<> {
 
     template <typename Promise>
     coroutine_handle<> await_suspend_promise(Promise& promise) noexcept {
+      // 如果任务执行过程中发生异常，恢复线程局部异常处理上下文
+      if (promise.result().hasException()) {
+        std::rethrow_exception(promise.result().exception().get_exception_ptr());
+      }
+
       // If ScopeExitTask has been attached, then we expect that the
       // ScopeExitTask will handle the lifetime of the async stack. See
       // ScopeExitTaskPromise's FinalAwaiter for more details.
@@ -105,7 +110,7 @@ class TaskPromiseBase : public BasePromise<> {
 
       folly::popAsyncStackFrameCallee(promise.getAsyncFrame());
       if (promise.result().hasException()) {
-        auto [handle, frame] =
+        auto [handle, frame] = 
             promise.continuationRef(privateTag())
                 .getErrorHandle(promise.result().exception());
         return handle.getHandle();
@@ -122,7 +127,10 @@ class TaskPromiseBase : public BasePromise<> {
     [[noreturn]] void await_resume() noexcept { folly::assume_unreachable(); }
   };
 
-  TaskPromiseBase() noexcept = default;
+  TaskPromiseBase() noexcept {
+    // 设置线程局部异常处理上下文
+    exceptionContext_ = std::current_exception();
+  }
   ~TaskPromiseBase() = default;
 
  public:
@@ -165,6 +173,9 @@ class TaskPromiseBase : public BasePromise<> {
       coroutine_handle<ScopeExitTaskPromiseBase> scopeExit) noexcept {
     return std::exchange(p.scopeExit_, scopeExit);
   }
+
+  // 线程局部异常处理上下文
+  std::exception_ptr exceptionContext_;
 
   // From the base: continuation_, asyncFrame_, executor_, cancelToken_,
   // hasCancelTokenOverride_
