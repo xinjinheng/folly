@@ -35,6 +35,113 @@ constexpr auto kBigGrowthFactor = 1.7;
 namespace folly {
 namespace threadlocal_detail {
 
+// 内存泄漏检测工具类实现
+ThreadLocalLeakDetector::ThreadLocalLeakDetector() {
+  // 注册进程退出时的泄漏检测
+  static auto exitHandler = []() {
+    ThreadLocalLeakDetector::instance().reportLeaks();
+  };
+  std::atexit(exitHandler);
+}
+
+ThreadLocalLeakDetector::~ThreadLocalLeakDetector() {
+  if (config_.reportOnExit) {
+    reportLeaks();
+  }
+}
+
+ThreadLocalLeakDetector& ThreadLocalLeakDetector::instance() {
+  static ThreadLocalLeakDetector detector;
+  return detector;
+}
+
+void ThreadLocalLeakDetector::enable() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  config_.enabled = true;
+}
+
+void ThreadLocalLeakDetector::disable() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  config_.enabled = false;
+}
+
+void ThreadLocalLeakDetector::setReportOnExit(bool report) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  config_.reportOnExit = report;
+}
+
+void ThreadLocalLeakDetector::setAbortOnLeak(bool abort) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  config_.abortOnLeak = abort;
+}
+
+void ThreadLocalLeakDetector::setReporter(std::function<void(const std::string&)> reporter) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  config_.reporter = std::move(reporter);
+}
+
+void ThreadLocalLeakDetector::registerElement(void* ptr, const std::type_info& typeInfo) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (config_.enabled) {
+    elements_[ptr] = &typeInfo;
+  }
+}
+
+void ThreadLocalLeakDetector::unregisterElement(void* ptr) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (config_.enabled) {
+    elements_.erase(ptr);
+  }
+}
+
+ThreadLocalLeakStats ThreadLocalLeakDetector::getStats() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  ThreadLocalLeakStats stats;
+  stats.totalElements = elements_.size();
+  stats.leakedElements = elements_.size();
+
+  for (const auto& pair : elements_) {
+    const std::type_info* typeInfo = pair.second;
+    if (typeInfo) {
+      stats.leakedByType[typeInfo->name()]++;
+    } else {
+      stats.leakedByType["unknown"]++;
+    }
+  }
+
+  return stats;
+}
+
+void ThreadLocalLeakDetector::reportLeaks() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!config_.enabled || elements_.empty()) {
+    return;
+  }
+
+  std::string report;
+  report += "ThreadLocal memory leaks detected:\n";
+  report += "Total leaked elements: " + std::to_string(elements_.size()) + "\n";
+
+  for (const auto& pair : elements_) {
+    const std::type_info* typeInfo = pair.second;
+    if (typeInfo) {
+      report += "  Type: " + std::string(typeInfo->name()) + ", Address: " + std::to_string(reinterpret_cast<uintptr_t>(pair.first)) + "\n";
+    } else {
+      report += "  Type: unknown, Address: " + std::to_string(reinterpret_cast<uintptr_t>(pair.first)) + "\n";
+    }
+  }
+
+  if (config_.reporter) {
+    config_.reporter(report);
+  } else {
+    LOG(ERROR) << report;
+  }
+
+  if (config_.abortOnLeak) {
+    std::abort();
+  }
+}
+
 namespace {
 
 struct murmur_hash_fn {
@@ -119,6 +226,7 @@ bool ThreadEntrySet::contains(ThreadEntry* entry) const {
 
 bool ThreadEntrySet::insert(ThreadEntry* entry) {
   DCHECK(basicSanity());
+  DCHECK(entry != nullptr) << "Attempt to insert null ThreadEntry";
   auto iter = entryToVectorSlot.find(entry);
   if (iter != entryToVectorSlot.end()) {
     // Entry already present. Sanity check and exit.
@@ -128,11 +236,14 @@ bool ThreadEntrySet::insert(ThreadEntry* entry) {
   threadElements.emplace_back(entry);
   auto idx = threadElements.size() - 1;
   entryToVectorSlot[entry] = idx;
+  // 更新版本号
+  version.fetch_add(1, std::memory_order_release);
   return true;
 }
 
 bool ThreadEntrySet::insert(const Element& element) {
   DCHECK(basicSanity());
+  DCHECK(element.threadEntry != nullptr) << "Attempt to insert Element with null ThreadEntry";
   auto iter = entryToVectorSlot.find(element.threadEntry);
   if (iter != entryToVectorSlot.end()) {
     // Entry already present. Skip copying over element. Caller
@@ -143,11 +254,14 @@ bool ThreadEntrySet::insert(const Element& element) {
   threadElements.push_back(element);
   auto idx = threadElements.size() - 1;
   entryToVectorSlot[element.threadEntry] = idx;
+  // 更新版本号
+  version.fetch_add(1, std::memory_order_release);
   return true;
 }
 
 ThreadEntrySet::Element ThreadEntrySet::erase(ThreadEntry* entry) {
   DCHECK(basicSanity());
+  DCHECK(entry != nullptr) << "Attempt to erase null ThreadEntry";
   auto iter = entryToVectorSlot.find(entry);
   if (iter == entryToVectorSlot.end()) {
     // Entry not present.
@@ -168,6 +282,8 @@ ThreadEntrySet::Element ThreadEntrySet::erase(ThreadEntry* entry) {
     compress();
   }
   DCHECK(basicSanity());
+  // 更新版本号
+  version.fetch_add(1, std::memory_order_release);
   return current;
 }
 
@@ -204,15 +320,17 @@ bool ThreadEntry::cachedInSetMatchesElementsArray(uint32_t id) {
 
 void ThreadEntrySet::compress() {
   assert(compressible());
-  // compress the vector
-  threadElements.shrink_to_fit();
-  // compress the index
-  EntryIndex newIndex;
-  newIndex.reserve(entryToVectorSlot.size());
-  while (!entryToVectorSlot.empty()) {
-    newIndex.insert(entryToVectorSlot.extract(entryToVectorSlot.begin()));
+  // 创建新的vector并复制元素
+  ElementVector newVec(threadElements.begin(), threadElements.end());
+  // 交换vector
+  threadElements.swap(newVec);
+  // 更新entryToVectorSlot映射
+  entryToVectorSlot.clear();
+  for (size_t i = 0; i < threadElements.size(); ++i) {
+    entryToVectorSlot[threadElements[i].threadEntry] = i;
   }
-  entryToVectorSlot = std::move(newIndex);
+  // 更新版本号
+  version.fetch_add(1, std::memory_order_release);
 }
 
 /**
@@ -769,6 +887,19 @@ void ThreadEntry::resetElementImplAfterSet(
     const ElementWrapper& element, uint32_t id) {
   auto& set = meta->allId2ThreadEntrySets_[id];
   auto rlock = set.rlock();
+  
+  // 动态边界检查与自动扩容
+  size_t currentCapacity = getElementsCapacity();
+  if (currentCapacity <= id) {
+    // 调用reserve方法进行自动扩容
+    EntryID tempId;
+    tempId.value.store(id, std::memory_order_relaxed);
+    meta->reserve(&tempId);
+    // 重新获取扩容后的容量
+    currentCapacity = getElementsCapacity();
+    DCHECK(currentCapacity > id) << "Failed to reserve enough capacity for id " << id;
+  }
+  
   cleanupElement(id);
   elements[id] = element;
   if (removed_) {
